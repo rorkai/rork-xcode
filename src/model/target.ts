@@ -479,8 +479,35 @@ export class NativeTarget extends Target<NativeTargetProperties> {
       return undefined;
     }
 
-    const destination = embedDestinationFor(extension.isWatchOS() ? ProductType.watchApp : extension.productType);
-    const phase = this.ensureBuildPhase(Isa.copyFilesBuildPhase, { name: destination.phaseName });
+    // A watchOS extension, such as a complication's widget extension inside
+    // a watch app, embeds by its product type under PlugIns like any other.
+    const isWatchApplication = extension.isWatchOS() && !extension.productType?.includes("extension");
+    const destination = embedDestinationFor(isWatchApplication ? ProductType.watchApp : extension.productType);
+    const phase = this.unsharedCopyPhase(
+      this.ensureBuildPhase(Isa.copyFilesBuildPhase, { name: destination.phaseName }),
+    );
+
+    if (extension.isWatchOS() && !isWatchApplication) {
+      for (const previous of this.buildPhases()) {
+        if (!CopyFilesBuildPhase.is(previous) || previous.name !== "Embed Watch Content") {
+          continue;
+        }
+        const moved = previous.buildFileIds.filter((id) => {
+          const file = this.project.get(id);
+          return BuildFile.is(file) && file.fileReference()?.id === product.id;
+        });
+        if (moved.length === 0) {
+          continue;
+        }
+        const source = this.unsharedCopyPhase(previous);
+        for (const id of moved) {
+          source.removeBuildFile(id);
+        }
+        if (!phase.buildFileIds.some((id) => this.project.get(id)?.getString("fileRef") === product.id)) {
+          phase.appendBuildFile(moved[0]!);
+        }
+      }
+    }
 
     // Destination fields are written unconditionally, so a pre-existing
     // phase with the right name but a wrong destination is repaired in
@@ -489,6 +516,23 @@ export class NativeTarget extends Target<NativeTargetProperties> {
     phase.set("dstSubfolderSpec", destination.dstSubfolderSpec);
     phase.ensureBuildFile(product, { settings: { ATTRIBUTES: ["RemoveHeadersOnCopy"] } });
     return phase;
+  }
+
+  private unsharedCopyPhase(phase: CopyFilesBuildPhase): CopyFilesBuildPhase {
+    const shared = this.project.targets().some((target) => target !== this && target.buildPhases().includes(phase));
+    if (!shared) {
+      return phase;
+    }
+    const copy = this.project.add(
+      Isa.copyFilesBuildPhase,
+      { ...phase.properties, files: [...phase.buildFileIds] },
+      `${phase.id} ${this.id}`,
+    );
+    this.set(
+      "buildPhases",
+      stringItems(this.properties["buildPhases"]).map((id) => (id === phase.id ? copy.id : id)),
+    );
+    return copy;
   }
 
   /**
