@@ -349,6 +349,82 @@ describe("scaffolding an extension target", () => {
     expect(watchApp.embeddedTargets()).toEqual([complication]);
   });
 
+  it.each([
+    { shared: false, alreadyEmbedded: false },
+    { shared: true, alreadyEmbedded: false },
+    { shared: true, alreadyEmbedded: true },
+  ])(
+    "repairs legacy watch embedding without changing other phases (shared=$shared, alreadyEmbedded=$alreadyEmbedded)",
+    ({ shared, alreadyEmbedded }) => {
+      const project = openApp();
+      const host = project.findMainAppTarget("ios");
+      assert(host);
+      const watchApp = project.addNativeTarget({
+        name: "DemoWatch",
+        productType: ProductType.application,
+        buildSettings: { WATCHOS_DEPLOYMENT_TARGET: "11.0", SDKROOT: "watchos" },
+      });
+      const widget = project.addNativeTarget({
+        name: "DemoWatchWidget",
+        productType: ProductType.appExtension,
+        buildSettings: { WATCHOS_DEPLOYMENT_TARGET: "11.0", SDKROOT: "watchos" },
+      });
+      const product = widget.productReference;
+      assert(product);
+      const oldPhase = host.embed(watchApp);
+      assert(oldPhase);
+      const oldFile = oldPhase.ensureBuildFile(product, { settings: { ATTRIBUTES: ["RemoveHeadersOnCopy"] } });
+      const unrelated = host.ensureBuildPhase(Isa.copyFilesBuildPhase, {
+        name: "Copy elsewhere",
+        dstPath: "Extras",
+        dstSubfolderSpec: CopyFilesDestination.productsDirectory,
+      });
+      unrelated.appendBuildFile(oldFile.id);
+      const destination = host.ensureBuildPhase(Isa.copyFilesBuildPhase, {
+        name: "Embed Foundation Extensions",
+        dstPath: "",
+        dstSubfolderSpec: CopyFilesDestination.plugins,
+      });
+      destination.ensureBuildFile(watchApp.productReference!);
+      const existingFile = alreadyEmbedded ? destination.ensureBuildFile(product) : undefined;
+      if (shared) {
+        ensurePush(watchApp.properties, "buildPhases", oldPhase.id);
+        ensurePush(watchApp.properties, "buildPhases", destination.id);
+      }
+      const oldProperties = structuredClone(oldPhase.properties);
+      const oldFileIds = oldPhase.buildFileIds;
+      const destinationProperties = structuredClone(destination.properties);
+      const unrelatedProperties = structuredClone(unrelated.properties);
+
+      const embedded = host.embed(widget);
+      assert(embedded);
+      const remainingWatchPhase = host.findBuildPhase(Isa.copyFilesBuildPhase, "Embed Watch Content");
+      assert(remainingWatchPhase);
+      expect(remainingWatchPhase.buildFileIds).not.toContain(oldFile.id);
+      expect(remainingWatchPhase.buildFileIds).toEqual(oldFileIds.filter((id) => id !== oldFile.id));
+      expect(embedded.buildFileIds).toContain(existingFile?.id ?? oldFile.id);
+      expect(embedded.buildFileIds).toHaveLength(2);
+      expect(unrelated.properties).toEqual(unrelatedProperties);
+      expect(project.get(oldFile.id)).toBe(oldFile);
+      if (shared) {
+        expect(oldPhase.properties).toEqual(oldProperties);
+        expect(destination.properties).toEqual(destinationProperties);
+        expect(watchApp.buildPhases()).toContain(oldPhase);
+        expect(watchApp.buildPhases()).toContain(destination);
+        expect(remainingWatchPhase.id).not.toBe(oldPhase.id);
+        expect(embedded.id).not.toBe(destination.id);
+      } else {
+        expect(remainingWatchPhase).toBe(oldPhase);
+        expect(embedded).toBe(destination);
+      }
+      const once = project.build();
+      expect(host.embed(widget)).toBe(embedded);
+      expect(project.build()).toBe(once);
+      expect(XcodeProject.parse(once).document).toEqual(project.document);
+      expect(project.validate()).toEqual([]);
+    },
+  );
+
   it("reads embedded targets back through the copy-files phases", () => {
     const project = openApp();
     const host = project.findMainAppTarget("ios");
